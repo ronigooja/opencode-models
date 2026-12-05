@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { applyCatalog } from "../src/models"
 import type { ProviderEditor } from "@opencode/plugin/promise/provider"
 import { Model, Provider } from "@opencode/plugin"
-import plugin, { configDirectory, readCache, readConfig, selectProvider } from "../src/server"
+import plugin, { configDirectory, readCache, readConfig, selectProviders } from "../src/server"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -60,11 +60,13 @@ try {
   assert.deepEqual(await readConfig(dir), { model: "gateway/test" })
   const gateway = { name: "Gateway", settings: { baseURL: "http://localhost", apiKey: "mock-only" } }
   await writeFile(path.join(dir, "opencode.json"), JSON.stringify({ providers: { gateway } }))
-  assert.deepEqual(selectProvider(await readConfig(dir), undefined), { id: "gateway", name: "Gateway", baseURL: "http://localhost", apiKey: "mock-only" })
-  assert.match(selectProvider({ providers: { gateway, other: gateway } }, undefined).reason ?? "", /found 2/)
-  assert.equal(selectProvider({ providers: { gateway, other: gateway } }, "other").id, "other")
-  assert.match(selectProvider({ providers: { gateway: { settings: { baseURL: "http://localhost" } } } }, "gateway").reason ?? "", /Missing/)
-  assert.match(selectProvider({ providers: { gateway: { settings: { baseURL: "http://localhost" } } } }, undefined).reason ?? "", /found 0/)
+  assert.deepEqual(selectProviders(await readConfig(dir), undefined), [{ id: "gateway", name: "Gateway", baseURL: "http://localhost", apiKey: "mock-only" }])
+  const multiple = { providers: { gateway, other: gateway, incomplete: { settings: { baseURL: "http://localhost" } } } }
+  assert.deepEqual(selectProviders(multiple, undefined).map((provider) => provider.id), ["gateway", "other"])
+  assert.deepEqual(selectProviders(multiple, "other").map((provider) => provider.id), ["other"])
+  assert.deepEqual(selectProviders(multiple, ["other", "gateway", "other", "incomplete"]).map((provider) => provider.reason ?? provider.id), ["other", "gateway", "Missing gateway configuration"])
+  assert.deepEqual(selectProviders(multiple, []), [])
+  assert.deepEqual(selectProviders({ providers: { incomplete: multiple.providers.incomplete } }, undefined), [])
   await writeFile(path.join(dir, "opencode.json"), '{ invalid }')
   await assert.rejects(readConfig(dir))
   delete process.env.OPENCODE_CONFIG_DIR
@@ -80,49 +82,76 @@ try {
 }
 console.log("catalog conversion passed")
 
-const catalog = { gateway: { data: [{ id: "gpt-test" }] }, official: { providers: { openai: {} } }, savedAt: 1 }
-assert.deepEqual(readCache(JSON.parse(JSON.stringify(catalog))), catalog)
-for (const invalid of [undefined, {}, { ...catalog, gateway: {} }, { ...catalog, gateway: { data: [{ id: "gpt-image-1" }] } }, { ...catalog, official: [] }, { ...catalog, savedAt: "1" }]) assert.equal(readCache(invalid), undefined)
+const catalog = {
+  providers: {
+    gateway: { url: "https://gateway.test/models", gateway: { data: [{ id: "gpt-test" }] } },
+    other: { url: "https://other.test/models", gateway: { data: [{ id: "other-cached" }] } },
+  },
+  official: { providers: { openai: {} } },
+}
+assert.deepEqual(readCache(JSON.parse(JSON.stringify(catalog))), { catalogs: new Map(Object.entries(catalog.providers)), official: catalog.official })
+for (const invalid of [undefined, {}, { ...catalog, providers: { broken: { url: "https://broken.test/models", gateway: { data: [{ id: "gpt-image-1" }] } } } }, { ...catalog, official: [] }]) assert.equal(readCache(invalid), undefined)
 
 const cacheDir = await mkdtemp(path.join(process.cwd(), "test-cache-"))
 const oldDir = process.env.OPENCODE_CONFIG_DIR
 const oldFetch = globalThis.fetch
 try {
   process.env.OPENCODE_CONFIG_DIR = cacheDir
-  await writeFile(path.join(cacheDir, "opencode.json"), JSON.stringify({ providers: { gateway: { settings: { baseURL: "http://localhost", apiKey: "mock-only" } } } }))
+  await writeFile(path.join(cacheDir, "opencode.json"), JSON.stringify({ providers: {
+    gateway: { settings: { baseURL: "https://gateway.test", apiKey: "gateway-key" } },
+    other: { settings: { baseURL: "https://other.test", apiKey: "other-key" } },
+  } }))
   let stored: unknown = catalog
-  let transformed = false
+  let transformed: Record<string, string[]> = {}
   let reloaded: (() => void) | undefined
   let refreshDone = new Promise<void>((resolve) => { reloaded = resolve })
   let officialFails = true
-  globalThis.fetch = (async (url: string | URL | Request) => {
-    if (String(url).startsWith("http://localhost/")) return new Response(JSON.stringify({ data: [{ id: "gpt-new" }] }))
+  let otherFails = true
+  const requests: [string, string | null][] = []
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    requests.push([String(url), new Headers(init?.headers).get("Authorization")])
+    if (String(url) === catalog.providers.gateway.url) return new Response(JSON.stringify({ data: [{ id: "gpt-new" }] }))
+    if (String(url) === catalog.providers.other.url) {
+      if (otherFails) return new Response(null, { status: 500 })
+      return new Response(JSON.stringify({ data: [{ id: "other-new" }] }))
+    }
     if (officialFails) throw new Error("offline")
     return new Response(JSON.stringify({ providers: {} }))
   }) as typeof fetch
+  let transform: (editor: ProviderEditor) => void
+  const collect = () => {
+    transformed = {}
+    transform({
+      get: () => undefined,
+      add: ({ info, models }: { info: Provider.Info; models: readonly Model.Info[] }) => { transformed[info.id] = models.map((model) => model.id) },
+    } as unknown as ProviderEditor)
+  }
   const ctx = {
     options: {},
     storage: { get: async () => stored, set: async (_key: string, value: unknown) => { stored = value; reloaded?.() } },
     provider: {
-      transform: async (callback: (editor: ProviderEditor) => void) => { saved = []; callback(editor); transformed = saved.some((model) => model.id === "gpt-test") },
-      reload: async () => {},
+      transform: async (callback: (editor: ProviderEditor) => void) => { transform = callback; collect() },
+      reload: async () => collect(),
     },
   } as unknown as Context
   const cleanup = await plugin.setup(ctx)
-  assert.equal(transformed, true)
+  assert.deepEqual(transformed, { gateway: ["gpt-test"], other: ["other-cached"] })
   await refreshDone
+  assert.deepEqual(transformed, { gateway: ["gpt-new"], other: ["other-cached"] })
+  assert.deepEqual(requests, [[catalog.providers.gateway.url, "Bearer gateway-key"], [catalog.providers.other.url, "Bearer other-key"], ["https://models.opencode.ai/catalog.json", null]])
   assert.deepEqual((stored as typeof catalog).official, catalog.official)
-  assert.equal((stored as typeof catalog).gateway.data[0].id, "gpt-new")
-  assert.deepEqual(Object.keys(stored as object).sort(), ["gateway", "official", "savedAt"])
+  assert.equal((stored as typeof catalog).providers.gateway.gateway.data[0].id, "gpt-new")
+  assert.deepEqual((stored as typeof catalog).providers.other, catalog.providers.other)
   if (cleanup) await cleanup()
   for (const invalid of [undefined, { gateway: {} }]) {
     stored = invalid
-    transformed = true
     officialFails = false
     refreshDone = new Promise<void>((resolve) => { reloaded = resolve })
     const stop = await plugin.setup(ctx)
-    assert.equal(transformed, false)
+    assert.deepEqual(transformed, {})
     await refreshDone
+    assert.deepEqual(transformed, otherFails ? { gateway: ["gpt-new"] } : { gateway: ["gpt-new"], other: ["other-new"] })
+    otherFails = false
     if (stop) await stop()
   }
 } finally {
